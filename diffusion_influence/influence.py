@@ -84,6 +84,41 @@ class DiffusionTask(metaclass=abc.ABCMeta):
         # Compute the loss
         return nn.functional.mse_loss(model_output, noise, reduction=reduction)
 
+    def compute_train_loss_at_time(
+        self,
+        batch: Union[tuple[Tensor, ...], dict[str, Tensor]],
+        model: nn.Module,
+        time: int,
+        reduction: Literal["mean", "sum"] = "mean",
+        num_augment_samples: Optional[int] = None,
+        apply_train_augmentations: bool = True,
+    ) -> Tensor:
+        """Compute the diffusion MSE loss with all samples fixed to one timestep."""
+        x0 = batch[self.batch_image_idx]
+        num_augment_samples = num_augment_samples or self.num_augment_samples_loss
+
+        assert x0.shape[0] == 1, "Batch size must be 1."
+        x0_repeated = (
+            torch.stack(
+                [
+                    self.train_augmentations(x0.squeeze(0))
+                    for _ in range(num_augment_samples)
+                ],
+                dim=0,
+            )
+            if apply_train_augmentations
+            else x0.repeat(num_augment_samples, 1, 1, 1)
+        )
+        device: torch.device = self.device or next(iter(model.parameters())).device
+        x0_repeated = x0_repeated.to(device)
+        timesteps = torch.full(
+            (x0_repeated.shape[0],), int(time), device=device, dtype=torch.long
+        )
+        noise = torch.randn_like(x0_repeated)
+        xt = self.noise_scheduler.add_noise(x0_repeated, noise, timesteps)
+        model_output: Tensor = model(xt, timesteps).sample
+        return nn.functional.mse_loss(model_output, noise, reduction=reduction)
+
     @abc.abstractmethod
     def compute_measurement(
         self,
@@ -106,6 +141,14 @@ class DiffusionTask(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError("Measurement computation is not implemented.")
 
+    def compute_measurement_at_time(
+        self,
+        batch: Union[tuple[Tensor, ...], dict[str, Tensor]],
+        model: nn.Module,
+        time: int,
+    ) -> Tensor:
+        raise NotImplementedError("Fixed-timestep measurement is not implemented.")
+
 
 class DiffusionLossTask(DiffusionTask):
     def compute_measurement(
@@ -119,6 +162,21 @@ class DiffusionLossTask(DiffusionTask):
             reduction="mean",
             num_augment_samples=self.num_augment_samples_measurement,
             apply_train_augmentations=False,  # We don't want to augment the measurement
+        )
+
+    def compute_measurement_at_time(
+        self,
+        batch: Union[tuple[Tensor, ...], dict[str, Tensor]],
+        model: nn.Module,
+        time: int,
+    ) -> Tensor:
+        return self.compute_train_loss_at_time(
+            batch,
+            model,
+            reduction="mean",
+            num_augment_samples=self.num_augment_samples_measurement,
+            apply_train_augmentations=False,
+            time=time,
         )
 
 
@@ -521,6 +579,23 @@ def data_batch_to_diffusion_regression_batch(
     # Rearrange the target to have the channel dimension last, which is expected by
     # `KFACLinearOperator` for the `MSELoss`
     return inputs, rearrange(targets, "... c h w -> ... (h w c)")
+
+
+def data_batch_to_diffusion_regression_batch_at_time(
+    batch,
+    noise_scheduler: DDPMScheduler,
+    timestep: int,
+    batch_image_idx: Union[str, int] = "input",
+) -> tuple[tuple[Tensor, Tensor], Tensor]:
+    """K-FAC regression batch with a fixed diffusion timestep."""
+    x0: Tensor = batch[batch_image_idx]
+    batch_shape = x0.shape[:-3]
+    device = x0.device
+    timesteps = torch.full(batch_shape, int(timestep), device=device, dtype=torch.long)
+    noise = torch.randn_like(x0)
+    xt = noise_scheduler.add_noise(x0, noise, timesteps)  # type: ignore
+    inputs = (xt, timesteps)
+    return inputs, rearrange(noise, "... c h w -> ... (h w c)")
 
 
 class KFACCompatibleImageRegressionModelWrapper(nn.Module):

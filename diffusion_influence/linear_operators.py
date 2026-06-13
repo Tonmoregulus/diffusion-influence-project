@@ -1,6 +1,5 @@
 from typing import Protocol
 
-from curvlinops import KFACInverseLinearOperator
 from torch import Tensor
 
 ParameterType = list[Tensor]
@@ -14,15 +13,16 @@ class ParameterPreconditioningLinearOperator(Protocol):
 
 
 class KFACInverseLinearOperatorWrapper(ParameterPreconditioningLinearOperator):
-    def __init__(self, inverse_kfac: KFACInverseLinearOperator):
+    def __init__(self, inverse_kfac, params: ParameterType):
         self.inverse_kfac = inverse_kfac
+        self._params = params
 
     def matvec(self, X: ParameterType) -> ParameterType:
         return self.inverse_kfac @ X
 
     @property
     def params(self) -> ParameterType:
-        return self.inverse_kfac._A._params
+        return self._params
 
 
 class ConstantPreconditioner(ParameterPreconditioningLinearOperator):

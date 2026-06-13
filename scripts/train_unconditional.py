@@ -410,7 +410,10 @@ def main(config: DiffusionTrainConfig, accelerator: Accelerator):
         accelerator.log(logs, step=step)
 
         # ------------------------------- Evaluation -----------------------------------
-        if step % config.eval_frequency == 0 or step == config.num_training_iter - 1:
+        should_run_eval = config.run_eval_during_training and (
+            step % config.eval_frequency == 0 or step == config.num_training_iter - 1
+        )
+        if should_run_eval:
             accelerator.wait_for_everyone()
             if accelerator.is_main_process:
                 unet = accelerator.unwrap_model(model)

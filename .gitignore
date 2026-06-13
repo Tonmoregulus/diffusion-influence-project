@@ -165,6 +165,7 @@ cython_debug/
 
 # Output logging and experiments directory:
 /outputs/
+/outputs_local/
 
 CIFAR2/saved
 CIFAR10/saved
@@ -175,6 +176,7 @@ CelebA/saved
 # Data directory:
 /data/*/
 /data/*
+/.hf_cache/
 
 CIFAR2/data
 CIFAR10/data

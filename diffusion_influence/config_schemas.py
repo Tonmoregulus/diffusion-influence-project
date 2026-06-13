@@ -106,6 +106,11 @@ class PreconditionerType(str, enum.Enum):
     kfac = "kfac"
 
 
+class InfluenceMethod(str, enum.Enum):
+    global_ = "global"
+    time_factorized = "time_factorized"
+
+
 @dataclass
 class KFACConfig:
     num_samples_for_loss: int
@@ -180,6 +185,8 @@ class DiffusionTrainConfig:
     log_loss_at_timesteps: list[int]
     checkpoint_frequency: Optional[int] = None
     """Number of training iterations between checkpoints. If None, there will be only one checkpoint after training."""
+    run_eval_during_training: bool = True
+    """Whether to run expensive monitoring evals during training."""
     resume_from_checkpoint: Optional[Path] = None
     vae_name_or_path: Optional[str] = None
     """If specified, the model will be trained as a latent diffusion model, using the VAE in
@@ -301,6 +308,16 @@ class InfluenceConfig:
     """What measurement change to try and predict with influence functions."""
     measurement_kwargs: dict[str, Any] = field(default_factory=dict)
 
+    influence_method: InfluenceMethod = InfluenceMethod.global_
+    """Use the original global curvature path or timestep-factorized aggregation."""
+    time_factorized_timesteps: list[int] = field(default_factory=list)
+    """Timesteps to aggregate for the timestep-factorized approximation."""
+    time_factorized_weights: Optional[list[float]] = None
+    """Optional weights for the selected timesteps. Defaults to uniform weights."""
+    cache_timewise_inverse_kfac: bool = False
+    timewise_cached_inverse_kfac_dir: Optional[Path] = None
+    """Directory for per-timestep inverse K-FAC caches, named inverse_kfac_t{t}.pt."""
+
     def __post_init__(self):
         if self.cache_inverse_kfac and self.cached_inverse_kfac_path is None:
             raise ValueError(
@@ -317,6 +334,26 @@ class InfluenceConfig:
         elif self.measurement == MeasurementType.WEIGHTED_LOSS:
             assert len(self.measurement_kwargs) == 1
             assert "weighting" in self.measurement_kwargs
+
+        if self.influence_method == InfluenceMethod.time_factorized:
+            if self.measurement != MeasurementType.LOSS:
+                raise ValueError("time_factorized currently supports measurement=LOSS.")
+            if len(self.time_factorized_timesteps) == 0:
+                raise ValueError("time_factorized_timesteps must be non-empty.")
+            if self.time_factorized_weights is not None and len(
+                self.time_factorized_weights
+            ) != len(self.time_factorized_timesteps):
+                raise ValueError(
+                    "time_factorized_weights must match time_factorized_timesteps."
+                )
+            if (
+                self.cache_timewise_inverse_kfac
+                and self.timewise_cached_inverse_kfac_dir is None
+            ):
+                raise ValueError(
+                    "timewise_cached_inverse_kfac_dir is required when caching "
+                    "timewise inverse K-FAC."
+                )
 
         for gradient_compressor, compressor_kwargs in [
             (self.train_gradient_compressor, self.train_compressor_kwargs),

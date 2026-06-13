@@ -1,3 +1,4 @@
+import functools
 from operator import itemgetter
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
@@ -155,6 +156,25 @@ class ScoreCalculator:
             dataloader_kwargs=dataloader_kwargs,
         )
 
+    def get_train_gradients_iterable_at_time(
+        self,
+        train_dataset: data.Dataset,
+        time: int,
+        dataloader_kwargs: dict[str, Any] | None = None,
+    ) -> Iterable[tuple[int, Sequence[Tensor]]]:
+        return GradientIterable(
+            model=self.model,
+            params=self.params,
+            func=functools.partial(self.task.compute_train_loss_at_time, time=time),
+            preconditioner=Identity(params=self.params)
+            if self.precondition_query_gradients
+            else self.preconditioner,
+            num_batch_aggregations=self.num_loss_batch_aggregations,
+            dataset=train_dataset,
+            set_model_to_train=True,
+            dataloader_kwargs=dataloader_kwargs,
+        )
+
     def get_query_gradients_iterable(
         self,
         query_dataset: data.Dataset,
@@ -164,6 +184,25 @@ class ScoreCalculator:
             model=self.model,
             params=self.params,
             func=self.task.compute_measurement,
+            preconditioner=self.preconditioner
+            if self.precondition_query_gradients
+            else Identity(params=self.params),
+            num_batch_aggregations=self.num_measurement_batch_aggregations,
+            dataset=query_dataset,
+            set_model_to_train=False,
+            dataloader_kwargs=dataloader_kwargs,
+        )
+
+    def get_query_gradients_iterable_at_time(
+        self,
+        query_dataset: data.Dataset,
+        time: int,
+        dataloader_kwargs: dict[str, Any] | None = None,
+    ) -> Iterable[tuple[int, Sequence[Tensor]]]:
+        return GradientIterable(
+            model=self.model,
+            params=self.params,
+            func=functools.partial(self.task.compute_measurement_at_time, time=time),
             preconditioner=self.preconditioner
             if self.precondition_query_gradients
             else Identity(params=self.params),

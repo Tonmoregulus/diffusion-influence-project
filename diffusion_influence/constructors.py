@@ -9,17 +9,12 @@ import omegaconf
 import torch
 from curvlinops import (
     EKFACLinearOperator,
-    KFACInverseLinearOperator,
     KFACLinearOperator,
 )
 from datasets import Dataset, load_dataset
 from diffusers import AutoencoderKL, DDPMScheduler, UNet2DModel
 from torch import (
-    equal,
-    load,
     nn,
-    ones,
-    save,
 )
 from torch.optim import SGD, Adam, AdamW, Optimizer
 from torch.optim.lr_scheduler import CosineAnnealingLR, LRScheduler, SequentialLR
@@ -48,6 +43,7 @@ from diffusion_influence.diffusion.latent_diffusion_utils import (
 from diffusion_influence.influence import (
     KFACCompatibleImageRegressionModelWrapper,
     data_batch_to_diffusion_regression_batch,
+    data_batch_to_diffusion_regression_batch_at_time,
 )
 from diffusion_influence.iter_utils import (
     ChainedIterable,
@@ -231,13 +227,13 @@ def construct_datasets(
                 np.logical_or(
                     train_labels == AUTOMOBILE_LABEL, train_labels == HORSE_LABEL
                 )
-            )
+            ).ravel()
             test_labels = np.array(datasets["test"]["label"])  #  type: ignore
             test_idxs = np.argwhere(
                 np.logical_or(
                     test_labels == AUTOMOBILE_LABEL, test_labels == HORSE_LABEL
                 )
-            )
+            ).ravel()
             train_dataset = datasets["train"].select(train_idxs)  #  type: ignore
             eval_datasets = {
                 "test": datasets["test"].select(test_idxs),  # type: ignore
@@ -471,7 +467,7 @@ def construct_inverse_kfac_preconditioner(
     kfac_config: KFACConfig,
     dataloader_config: DataLoaderConfig,
     model: UNet2DModel,
-    params: list[nn.Parameter],
+    params: dict[str, nn.Parameter],
     vae: Optional[AutoencoderKL],
     noise_scheduler: DDPMScheduler,
     train_dataset: Dataset,
@@ -545,101 +541,109 @@ def construct_inverse_kfac_preconditioner(
         num_per_example_loss_terms=1,
         check_deterministic=kfac_config.check_deterministic,
     )
-    # KFAC and its inverse are still not computed here, only in next step if it is
-    # cached to disk or in `ScoreCalculator.compute_pairwise_scores` for the first
-    # matrix-vector product
-    kfac_ggn_inv = KFACInverseLinearOperator(
-        kfac_ggn,
+    kfac_ggn_inv = _invert_kfac_linear_operator(kfac_ggn, kfac_config)
+
+    if cache_inverse_kfac:
+        raise NotImplementedError(
+            "Inverse K-FAC caching is not supported with this curvlinops version. "
+            "Use cache_inverse_kfac=False."
+        )
+    elif cached_inverse_kfac_path is not None:
+        raise NotImplementedError(
+            "Loading cached inverse K-FAC is not supported with this curvlinops "
+            "version. Use cached_inverse_kfac_path=null."
+        )
+
+    return KFACInverseLinearOperatorWrapper(kfac_ggn_inv, params=list(params.values()))
+
+
+def _invert_kfac_linear_operator(kfac_ggn, kfac_config: KFACConfig):
+    if kfac_config.correct_eigenvalues:
+        return kfac_ggn.inverse(damping=kfac_config.damping)
+    return kfac_ggn.inverse(
         damping=kfac_config.damping,
         use_heuristic_damping=kfac_config.use_heuristic_damping,
         min_damping=kfac_config.min_damping,
         use_exact_damping=kfac_config.use_exact_damping,
     )
 
+
+def construct_inverse_kfac_preconditioner_at_time(
+    kfac_config: KFACConfig,
+    dataloader_config: DataLoaderConfig,
+    model: UNet2DModel,
+    params: dict[str, nn.Parameter],
+    vae: Optional[AutoencoderKL],
+    noise_scheduler: DDPMScheduler,
+    train_dataset: Dataset,
+    timestep: int,
+    cache_inverse_kfac: bool,
+    cached_inverse_kfac_path: Optional[Path],
+    device: torch.device,
+) -> KFACInverseLinearOperatorWrapper:
+    """Construct inverse K-FAC using only diffusion regression batches at one timestep."""
+    data_loader = DataLoader(
+        train_dataset,
+        shuffle=False,
+        batch_size=dataloader_config.train_batch_size,
+        num_workers=dataloader_config.num_workers,
+        pin_memory=dataloader_config.pin_memory,
+        persistent_workers=dataloader_config.persistent_workers,
+        drop_last=False,
+    )
+    data_loader = ChainedIterable(
+        *(data_loader for _ in range(kfac_config.num_samples_for_loss))
+    )
+    if vae is not None:
+        data_loader = reiterable_map(
+            functools.partial(vae_encode_batch, vae=vae, device=device),
+            data_loader,
+        )
+    data_loader = reiterable_map(
+        functools.partial(
+            data_batch_to_diffusion_regression_batch_at_time,
+            noise_scheduler=noise_scheduler,
+            timestep=timestep,
+        ),
+        data_loader,
+    )
+    data_loader = SizedIterable(
+        iterable=data_loader,
+        size=(
+            math.ceil(len(train_dataset) / dataloader_config.train_batch_size)
+            * kfac_config.num_samples_for_loss
+        ),
+    )
+
+    loss_fn = nn.MSELoss(reduction="mean")
+    kfac_wrapped_model = KFACCompatibleImageRegressionModelWrapper(model, device=device)
+    kfac_class = (
+        EKFACLinearOperator if kfac_config.correct_eigenvalues else KFACLinearOperator
+    )
+    kfac_ggn = kfac_class(
+        kfac_wrapped_model,
+        loss_fn,
+        params,
+        data_loader,
+        progressbar=kfac_config.use_progressbar,
+        fisher_type=kfac_config.fisher_type,
+        mc_samples=kfac_config.mc_samples,
+        kfac_approx=kfac_config.kfac_approx,
+        num_data=kfac_config.num_samples_for_loss * len(train_dataset),
+        num_per_example_loss_terms=1,
+        check_deterministic=kfac_config.check_deterministic,
+    )
+    kfac_ggn_inv = _invert_kfac_linear_operator(kfac_ggn, kfac_config)
+
     if cache_inverse_kfac:
-        if cached_inverse_kfac_path is None:
-            raise ValueError("Path to save inverse KFAC must be provided, got None")
-        # Make the directory if it doesn't exist
-        cached_inverse_kfac_path.parent.mkdir(parents=True, exist_ok=True)
-
-        logging.info("Computing KFAC GGN approximation and its inverse")
-        # Trigger KFAC computation and inversion
-        _ = kfac_ggn_inv @ ones(kfac_ggn_inv.shape[1], device=device)
-        logging.info(f"Saving inverse KFAC to {cached_inverse_kfac_path}")
-        save(kfac_ggn_inv.state_dict(), cached_inverse_kfac_path)
+        raise NotImplementedError(
+            "Timewise inverse K-FAC caching is not supported with this curvlinops "
+            "version. Use cache_timewise_inverse_kfac=False."
+        )
     elif cached_inverse_kfac_path is not None:
-        logging.info(f"Loading cached inverse KFAC from {cached_inverse_kfac_path}")
-        state_dict = load(cached_inverse_kfac_path, map_location=device)
-        # Verify that the model weights match the ones used to compute the inverse KFAC
-        loaded_model_state_dict: dict = state_dict["A"]["model_func_state_dict"]
-        for val, val_loaded in zip(
-            model.state_dict().values(), loaded_model_state_dict.values()
-        ):
-            if not equal(val, val_loaded):
-                raise ValueError(
-                    "The model weights do not match the ones used to compute the "
-                    "inverse KFAC approximation."
-                )
-        # Check if the hyperparameters match for the inverse. If not, recompute
-        # Note: We're not checking if the hyperparameters for the KFAC (not the inverse)
-        # match!!!
-        if (
-            state_dict["damping"] != kfac_config.damping
-            or state_dict["use_heuristic_damping"] != kfac_config.use_heuristic_damping
-            or state_dict["min_damping"] != kfac_config.min_damping
-            or state_dict["use_exact_damping"] != kfac_config.use_exact_damping
-        ):
-            logging.warning(
-                "The hyperparameters for the cached inverse KFAC do not match the "
-                + "current configuration:\n"
-                + "\tCached:\n"
-                + "\n".join(
-                    [
-                        f"\t\t{k}: {state_dict[k]}"
-                        for k in [
-                            "damping",
-                            "use_heuristic_damping",
-                            "min_damping",
-                            "use_exact_damping",
-                        ]
-                    ]
-                )
-                + "\n\tConfig:\n"
-                + "\n".join(
-                    [
-                        f"\t\t{k}: {v}"
-                        for k, v in zip(
-                            [
-                                "damping",
-                                "use_heuristic_damping",
-                                "min_damping",
-                                "use_exact_damping",
-                            ],
-                            [
-                                kfac_config.damping,
-                                kfac_config.use_heuristic_damping,
-                                kfac_config.min_damping,
-                                kfac_config.use_exact_damping,
-                            ],
-                        )
-                    ]
-                )
-                + "\nRecomputing the inverse KFAC."
-            )
-            # Load the state dict for non-inverted KFAC
-            # Note! This will overwrite the state_dict of kfac_ggn._model_func,
-            # i.e. the parameters of model will be replaced
-            kfac_ggn.load_state_dict(state_dict["A"])
-            # Invert again:
-            kfac_ggn_inv = KFACInverseLinearOperator(
-                kfac_ggn,
-                damping=kfac_config.damping,
-                use_heuristic_damping=kfac_config.use_heuristic_damping,
-                min_damping=kfac_config.min_damping,
-                use_exact_damping=kfac_config.use_exact_damping,
-            )
-        else:
-            # Just load the state dict
-            kfac_ggn_inv.load_state_dict(state_dict)
+        raise NotImplementedError(
+            "Loading cached timewise inverse K-FAC is not supported with this "
+            "curvlinops version. Use timewise_cached_inverse_kfac_dir=null."
+        )
 
-    return KFACInverseLinearOperatorWrapper(kfac_ggn_inv)
+    return KFACInverseLinearOperatorWrapper(kfac_ggn_inv, params=list(params.values()))

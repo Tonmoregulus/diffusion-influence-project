@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from diffusion_influence.compressor import WeightCompressor
 from diffusion_influence.config_schemas import (
+    InfluenceMethod,
     InfluenceConfig,
     MeasurementType,
     PreconditionerType,
@@ -26,6 +27,7 @@ from diffusion_influence.constructors import (
     construct_compressor,
     construct_datasets_with_transforms,
     construct_inverse_kfac_preconditioner,
+    construct_inverse_kfac_preconditioner_at_time,
     construct_model_and_vae,
     construct_model_training_config,
     construct_scheduler_from_config,
@@ -99,6 +101,7 @@ def main(config: InfluenceConfig):
     )
     # Prepare the dataset.
     train_dataset, eval_datasets = construct_datasets_with_transforms(data_config)
+    kfac_train_dataset = train_dataset
 
     # Define task
     # Get the train transforms for computing the per-example loss. These will
@@ -156,33 +159,37 @@ def main(config: InfluenceConfig):
     #################################### (E)K-FAC ######################################
 
     # Only consider layer types supported by the KFAC implementation.
-    params = [
-        p
-        for mod in model.modules()
-        for p in mod.parameters()
-        if isinstance(mod, (nn.Linear, nn.Conv2d)) and p.requires_grad
-    ]
-    # Construct the preconditioning matrix.
-    match config.preconditioner:
-        case PreconditionerType.identity:
-            preconditioner = Identity(params=params)
-        case PreconditionerType.kfac:
-            preconditioner = construct_inverse_kfac_preconditioner(
-                kfac_config=config.kfac,
-                dataloader_config=config.kfac_dataloader,
-                model=model,
-                params=params,
-                vae=vae,
-                noise_scheduler=noise_scheduler,
-                train_dataset=train_dataset,
-                cache_inverse_kfac=config.cache_inverse_kfac,
-                cached_inverse_kfac_path=config.cached_inverse_kfac_path,
-                device=DEVICE,
-            )
-        case _:
-            raise NotImplementedError(
-                f"Unsupported preconditioner: {config.preconditioner}"
-            )
+    kfac_params = {
+        f"model.{module_name}.{param_name}" if module_name else f"model.{param_name}": p
+        for module_name, mod in model.named_modules()
+        if isinstance(mod, (nn.Linear, nn.Conv2d))
+        for param_name, p in mod.named_parameters(recurse=False)
+        if p.requires_grad
+    }
+    params = list(kfac_params.values())
+    # Construct the preconditioning matrix for the original global method.
+    preconditioner = None
+    if config.influence_method == InfluenceMethod.global_:
+        match config.preconditioner:
+            case PreconditionerType.identity:
+                preconditioner = Identity(params=params)
+            case PreconditionerType.kfac:
+                preconditioner = construct_inverse_kfac_preconditioner(
+                    kfac_config=config.kfac,
+                    dataloader_config=config.kfac_dataloader,
+                    model=model,
+                    params=kfac_params,
+                    vae=vae,
+                    noise_scheduler=noise_scheduler,
+                    train_dataset=kfac_train_dataset,
+                    cache_inverse_kfac=config.cache_inverse_kfac,
+                    cached_inverse_kfac_path=config.cached_inverse_kfac_path,
+                    device=DEVICE,
+                )
+            case _:
+                raise NotImplementedError(
+                    f"Unsupported preconditioner: {config.preconditioner}"
+                )
 
     ############################## Influence Computation ##############################
 
@@ -213,36 +220,53 @@ def main(config: InfluenceConfig):
         compressor_kwargs=config.query_compressor_kwargs,
     )
 
-    # --- Calculate the influence scores ----
-    score_calculator = ScoreCalculator(
-        model,
-        task,
-        preconditioner=preconditioner,
-        num_loss_batch_aggregations=config.num_loss_batch_aggregations,
-        num_measurement_batch_aggregations=config.num_measurement_batch_aggregations,
-    )
-    query_gradient_iterable = get_and_possibly_cache_query_gradient_iterable(
-        config.cache_query_gradients,
-        query_dataset,
-        query_gradient_compressor,
-        score_calculator,
-    )
+    if config.influence_method == InfluenceMethod.time_factorized:
+        scores = compute_time_factorized_influence_scores(
+            config=config,
+            model=model,
+            vae=vae,
+            noise_scheduler=noise_scheduler,
+            task=task,
+            params=params,
+            kfac_params=kfac_params,
+            kfac_train_dataset=kfac_train_dataset,
+            train_dataset=train_dataset,
+            query_dataset=query_dataset,
+            query_gradient_compressor=query_gradient_compressor,
+        )
+    else:
+        assert preconditioner is not None
+        # --- Calculate the influence scores ----
+        score_calculator = ScoreCalculator(
+            model,
+            task,
+            preconditioner=preconditioner,
+            num_loss_batch_aggregations=config.num_loss_batch_aggregations,
+            num_measurement_batch_aggregations=config.num_measurement_batch_aggregations,
+            precondition_query_gradients=config.precondition_query_gradients,
+        )
+        query_gradient_iterable = get_and_possibly_cache_query_gradient_iterable(
+            config.cache_query_gradients,
+            query_dataset,
+            query_gradient_compressor,
+            score_calculator,
+        )
 
-    # --- Either compute the train gradients or load them from disk ---
-    train_gradient_iterable = get_and_possibly_cache_train_gradient_iterable(
-        config, train_dataset, train_gradient_compressor, score_calculator
-    )
+        # --- Either compute the train gradients or load them from disk ---
+        train_gradient_iterable = get_and_possibly_cache_train_gradient_iterable(
+            config, train_dataset, train_gradient_compressor, score_calculator
+        )
 
-    # Compute the scores
-    scores = score_calculator.compute_pairwise_scores_from_gradients(
-        query_gradients=query_gradient_iterable,
-        train_gradients=train_gradient_iterable,  # type: ignore
-        num_query_examples=len(query_dataset),
-        num_train_examples=len(train_dataset),
-        query_batch_size=config.query_batch_size,
-        train_batch_size=config.train_batch_size,
-        outer_is_query=config.outer_is_query_in_score_loop,
-    )
+        # Compute the scores
+        scores = score_calculator.compute_pairwise_scores_from_gradients(
+            query_gradients=query_gradient_iterable,
+            train_gradients=train_gradient_iterable,  # type: ignore
+            num_query_examples=len(query_dataset),
+            num_train_examples=len(train_dataset),
+            query_batch_size=config.query_batch_size,
+            train_batch_size=config.train_batch_size,
+            outer_is_query=config.outer_is_query_in_score_loop,
+        )
 
     logging.info(f"Scores shape: {scores.shape}")
     # --- Save the scores to a file
@@ -251,6 +275,111 @@ def main(config: InfluenceConfig):
 
     scores_path = output_dir / "influence_scores.npy"
     np.save(file=scores_path, arr=scores.cpu().numpy())
+
+
+def compute_time_factorized_influence_scores(
+    config: InfluenceConfig,
+    model: nn.Module,
+    vae,
+    noise_scheduler,
+    task: DiffusionTask,
+    params: Sequence[nn.Parameter],
+    kfac_params: dict[str, nn.Parameter],
+    kfac_train_dataset,
+    train_dataset,
+    query_dataset,
+    query_gradient_compressor: WeightCompressor,
+) -> Tensor:
+    if config.cached_train_gradients_path is not None:
+        logging.warning(
+            "Ignoring cached_train_gradients_path for time-factorized scores."
+        )
+
+    weights = config.time_factorized_weights
+    if weights is None:
+        weights = [1.0 / len(config.time_factorized_timesteps)] * len(
+            config.time_factorized_timesteps
+        )
+
+    scores_total: Tensor | None = None
+    for timestep, weight in zip(config.time_factorized_timesteps, weights):
+        logging.info(f"Computing time-factorized scores for timestep {timestep}")
+        match config.preconditioner:
+            case PreconditionerType.identity:
+                preconditioner = Identity(params=params)
+            case PreconditionerType.kfac:
+                cached_inverse_kfac_path = (
+                    config.timewise_cached_inverse_kfac_dir
+                    / f"inverse_kfac_t{timestep}.pt"
+                    if config.timewise_cached_inverse_kfac_dir is not None
+                    else None
+                )
+                preconditioner = construct_inverse_kfac_preconditioner_at_time(
+                    kfac_config=config.kfac,
+                    dataloader_config=config.kfac_dataloader,
+                    model=model,  # type: ignore[arg-type]
+                    params=kfac_params,
+                    vae=vae,
+                    noise_scheduler=noise_scheduler,
+                    train_dataset=kfac_train_dataset,
+                    timestep=timestep,
+                    cache_inverse_kfac=config.cache_timewise_inverse_kfac,
+                    cached_inverse_kfac_path=cached_inverse_kfac_path,
+                    device=DEVICE,
+                )
+            case _:
+                raise NotImplementedError(
+                    f"Unsupported preconditioner: {config.preconditioner}"
+                )
+
+        score_calculator = ScoreCalculator(
+            model,
+            task,
+            preconditioner=preconditioner,
+            num_loss_batch_aggregations=config.num_loss_batch_aggregations,
+            num_measurement_batch_aggregations=config.num_measurement_batch_aggregations,
+            precondition_query_gradients=config.precondition_query_gradients,
+        )
+
+        query_gradient_iterable = (
+            score_calculator.get_query_gradients_iterable_at_time(
+                query_dataset=query_dataset, time=timestep
+            )
+        )
+        if config.cache_query_gradients:
+            query_gradient_iterable = map(
+                func_on_enum(query_gradient_compressor.compress),
+                query_gradient_iterable,
+            )
+            query_gradient_iterable = list(query_gradient_iterable)
+            query_gradient_iterable = reiterable_map(
+                func_on_enum(query_gradient_compressor.decompress),
+                query_gradient_iterable,
+            )
+
+        train_gradient_iterable = (
+            score_calculator.get_train_gradients_iterable_at_time(
+                train_dataset=train_dataset, time=timestep
+            )
+        )
+
+        scores_t = score_calculator.compute_pairwise_scores_from_gradients(
+            query_gradients=query_gradient_iterable,
+            train_gradients=train_gradient_iterable,
+            num_query_examples=len(query_dataset),
+            num_train_examples=len(train_dataset),
+            query_batch_size=config.query_batch_size,
+            train_batch_size=config.train_batch_size,
+            outer_is_query=config.outer_is_query_in_score_loop,
+        )
+        scores_total = (
+            scores_t * weight
+            if scores_total is None
+            else scores_total + scores_t * weight
+        )
+
+    assert scores_total is not None
+    return scores_total
 
 
 def get_and_possibly_cache_train_gradient_iterable(

@@ -1,180 +1,426 @@
-<h1 align='center' style="text-align:center; font-weight:bold; font-size:2.0em;letter-spacing:2.0px;">
-                 Influence Functions for Diffusion Models</h1>
+# Influence Functions for Diffusion Models
 
+This repository is adapted from the research code for
+**Influence Functions for Scalable Data Attribution in Diffusion Models**.
 
-The research code for experiments in the paper [“Influence Functions for Scalable Data Attribution in Diffusion Models”](https://arxiv.org/abs/2410.13850) (by Bruno Mlodozeniec, Runa Eschenhagen, Juhan Bae, Alexander Immer, David Krueger and Richard E. Turner).
+Our course project studies whether second-order curvature information is necessary
+for diffusion-model data attribution. In addition to the original global K-FAC
+influence baseline, this version includes:
 
+- Hessian-free gradient similarity
+- Time-factorized K-FAC influence
+- Time-factorized gradient similarity
 
-# How to run
+The commands below reproduce the lightweight local experiment used in our report.
+They are designed for a Mac / CPU-friendly setup, so the dataset size, training
+steps, number of retrained models, and K-FAC samples are much smaller than the
+original paper-scale benchmark.
+
 ## Setup
-To get started, follow these steps:
-1. **Clone the GitHub Repository:** Begin by cloning the repository using the command:
-   ```shell
-   git clone git@github.com:BrunoKM/diffusion-influence.git
-   ```
-2. **Set Up Python Environment:** Ensure you have a version `>=3.11`.
-3. **Install Dependencies:** Install the dependencies by running:
-   ```shell
-   pip install -e .
-   ```
-## Replicating the results
 
+Use Python 3.11.
 
+```bash
+conda create -n diffusion-influence python=3.11 -y
+conda activate diffusion-influence
 
-### Commands for Linear Datamodelling Score (LDS) evaluation
-We provide the commands to run experiments on `CIFAR-2`. Substitute an output directory of your choice:
-```shell
-PROJECT_OUTPUT_DIR=...
-MODEL_TRAIN_OUTPUT_DIR="$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0";
+python -m pip install --upgrade pip setuptools wheel
+pip install -e .
+pip install 'huggingface_hub<0.26'
 ```
-#### Generate samples and retrain models for LDS benchmark:
-1. **Generate indices for retraining datasets:** 
-    ```shell
-    python scripts/generate_retrain_idxs.py dataset_name=cifar2 seed=0 retrain_subsample_size=2500 core_subsample_size=5000 num_validation_subsamples=1000 num_subsampled_datasets=1024 idxs_save_path=$PROJECT_OUTPUT_DIR'/idxs/${dataset_name}' hydra.run.dir='${idxs_save_path}'
-    ```
-    This generates the following in `$PROJECT_OUTPUT_DIR/idxs/${dataset_name}`:
-    - `idx_train.csv` — the (possibly subsampled) indices of the training dataset to use for training the "core" model to perform data attribution on.
-    - `idx_val.csv` — the (possibly subsampled) indices of the test/validation dataset to perform data attribution on.
-    - `retrain/sub_idx_{IDX}.csv` — the subsampled indices of the indices in `idx_train.csv` to use for re-training models on submsampled data for LDS evaluation
-2. **Train a diffusion model on the entire dataset**
-    ```shell
-    accelerate launch --gpu_ids=0 --main_process_port=18888 scripts/train_unconditional.py --config-name cifar2_ddpm data.examples_idxs_path=$PROJECT_OUTPUT_DIR'/idxs/${data.dataset_name}/idx_train.csv' hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR'
-    ```
-    For `cifar10`: replace `--config-name cifar10_ddpm` and leave `data.examples_idxs_path` unspecified (full dataset)
-3. **Generate samples**
-    ```shell
-    python3 scripts/sample_unconditional.py seed=0 pretrained_pipeline_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0/pipeline num_samples_to_generate=1000 batch_size=64 hydra.run.dir=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0/ddpm_samples sampling_method=DDPM num_inference_steps=1000 
-    ```
-4. **Retrain diffusion models on every retraining dataset**
-    Launch one training run per retraining dataset:
-    ```shell
-    for (( SUBIDX=0; SUBIDX<100; SUBIDX++ )); do
-        for (( SEED=0; SEED<5; SEED++ )); do
-            accelerate launch --gpu_ids=0 --main_process_port=18888 scripts/train_unconditional.py --config-name cifar2_ddpm \
-            seed=$SEED \
-            num_training_iter=16000 \
-            data.examples_idxs_path=$PROJECT_OUTPUT_DIR/idxs/\${data.dataset_name}/retrain/sub_idx_$SUBIDX.csv \
-            hydra.run.dir=$PROJECT_OUTPUT_DIR/\${data.dataset_name}/subidx$SUBIDX-$SEED \
-            eval_frequency=\${num_training_iter} \
-            eval_frequency=\${divide:\${num_training_iter},4} \
-            'log_loss_at_timesteps=[10,100]'
-        done
-    done
-    ```
-    - `eval_frequency=\${divide:\${num_training_iter},4} 'log_loss_at_timesteps=[10,100]'` overrides can be used for reduced logging (more infrequently and log less) for retraining models to save a bit of compute
-    - `num_training_iter=16000` to halve the number of training steps as there should only be half the data
-    - If you don't want `wandb` (Weights & Biases) logging, you can add the `wandb.mode=offline` flag
 
-#### Compute true counterfactual retraining measurements
-5. **Compute outputs (measurements) on the generated samples with different (retrained) models**
-    First for the core trained model:
-    ```shell
-    python scripts/compute_measure_function.py \
-        seed=0 \
-        pretrained_pipeline_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0/pipeline \
-        samples_dir_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0/ddpm_samples \
-        batch_size=128 \
-        dataset_name="cifar2" \
-        num_samples_for_measurement=5000 \
-        measurement=LOSS \
-        hydra.run.dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/'ddpm_samples_${measurement}_measurement'/idx_train-0'
-    ```
-    Then for all the retrained models:
-    ```shell
-    for (( SUBIDX=0; SUBIDX<100; SUBIDX++ )); do
-        for (( SEED=0; SEED<5; SEED++ )); do
-            python scripts/compute_measure_function.py \
-                seed=0 \
-                pretrained_model_dir_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/subidx$SUBIDX-$SEED/pipeline/unet \
-                pretrained_model_config_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/subidx$SUBIDX-$SEED/.hydra/config.yaml \
-                samples_dir_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0/ddpm_samples \
-                batch_size=128 \
-                dataset_name="cifar2" \
-                num_samples_for_measurement=5000 \
-                measurement=LOSS \
-                hydra.run.dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/'ddpm_samples_${measurement}_measurement'/subidx$SUBIDX-$SEED
-        done
-    done
-    ```
-    Change `measurement` to other values (e.g. `SIMPLIFIED_ELBO`) to evaluate other measurement functions.
+The `huggingface_hub<0.26` pin is needed because `diffusers==0.27.2` expects the
+older `cached_download` API.
 
-#### Compute influence scores (e.g. with influence functions, TRAK, ...)
-6. **Compute the scores with KFAC influence functions**
-    ```shell
-    python scripts/compute_influence.py --config-name compute_influence_ekfac_cifar2 pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/influence_for_ddpm_samples;
-    ```
-    **Precompute K-FAC**: to avoid recomputing K-FAC every time when calling the above script, add the `cache_inverse_kfac=True` flag and select a save-path with `cached_inverse_kfac_path=` to cache the K-FAC to the chosen location. If you already have a file with cached inverse K-FAC, re-use it by setting `cache_inverse_kfac=False` and pointing `cached_inverse_kfac_path=...` to that path.
-    
-    Change `measurement` to other values (e.g. `SIMPLIFIED_ELBO`) to approximate changes in other measurements.
-    Change `gradient_compressor` to e.g. `svd`, `quantization` or `identity` (no compression) for other compression methods.
-    You can also store the training example gradients to disk for future reuse by using the `cache_preconditioned_train_gradients` and `cached_preconditioned_train_gradients_path` arguments (see `diffusion_influence/config_schemas.py` doc-strings for details).
+For local runs, use a project-local Hugging Face cache:
 
-7. (optional) **Compute the scores with TRAK**
-    ```shell
-    MODEL_TRAIN_OUTPUT_DIR="$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0";
-    python scripts/featurise_trak_unconditional.py --config-name compute_trak_default pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/trak_for_ddpm_samples model_id=0 trak.save_dir=$MODEL_TRAIN_OUTPUT_DIR/trak_for_ddpm_samples/trak_features samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples
-    ```
-    Increment `model_id` and `pretrained_model_dir_path`, `pretrained_model_config_path` while keeping `trak.save_dir` the same if using an ensemble of models to compute the features (although, in all our experiments, we never consider ensembles).
+```bash
+export HF_HOME=./.hf_cache
+export HF_DATASETS_CACHE=./.hf_cache/datasets
+export TRANSFORMERS_CACHE=./.hf_cache/transformers
+```
 
-#### Compute the training attribution metrics (LDS)
-8. **Compute the LDS scores**
-    ```shell
-    python scripts/lds_score.py --config-name compute_lds_score_default dataset=cifar2 retrained_model_idxs_dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain measurement_dir=$PROJECT_OUTPUT_DIR/measurements/'{dataset}'/ddpm_samples_MeasurementType.LOSS_measurement train_model_idxs_path=/idxs/DatasetType.cifar2/idx_train.csv influence_path=$MODEL_TRAIN_OUTPUT_DIR/influence_for_ddpm_samples/influence_scores.npy
-    ```
-    - Replace `influence_path` with e.g. `$MODEL_TRAIN_OUTPUT_DIR/trak_for_ddpm_samples/scores.npy` to compute LDS scores for the influence estimated with TRAK (from step 7.), or any other method.
-    - Replace `measurement_dir` appropriately with the directories computed using other measurement functions (see step 5.) if you want to measure LDS for other measurements.
+Define output directories:
 
-### Retraining without the top influences experiments
-If you would also like to try evaluating the change in loss after retraining without the top influences, you can continue-on from after step 7 above with the following commands:
+```bash
+export PROJECT_OUTPUT_DIR=outputs_local
+export MODEL_TRAIN_OUTPUT_DIR=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/idx_train-0
+```
 
-9. **Generate the indices to train on**
-    ```shell
-    EXPERIMENT=influence_for_ddpm_samples
-    SAMPLE_IDX=0;  # Generated sample to try to change the measurement of
-    python scripts/generate_retrain_without_top_influences_idxs.py \
-        num_influences_to_remove=100 \
-        scores_path=$MODEL_TRAIN_OUTPUT_DIR/$EXPERIMENT/influence_scores.npy \
-        sample_idx=$SAMPLE_IDX \
-        samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
-        maximise_measurement=True \
-        dataset_name=cifar2 \
-        examples_idxs_path=/srv/shared/outputs/idxs/DatasetType.cifar2/idx_train.csv \
-        hydra.run.dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/counterfactual/$EXPERIMENT/'sample${sample_idx}_remove${num_influences_to_remove}'
-    ```
-    `maximise_measurement=True` specifies selecting examples the removal of which will maximise (increase) the measurement (loss).
-10. **Retrain the model on these inidices** 
-    ```shell
-    RETRAINED_MODEL_DIR=$OUTPUT_DIR/DatasetType.cifar2/counterfactual/${EXPERIMENT}/sample${SAMPLE_IDX}_remove100
-    accelerate launch --gpu_ids=0 --main_process_port=18888 scripts/train_unconditional.py \
-        --config-name cifar2_ddpm \
-        seed=$IDX \
-        data.examples_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/counterfactual/$EXPERIMENT/sample${IDX}_remove$NUMREMOVE/idx_train.csv \
-        hydra.run.dir=$RETRAINED_MODEL_DIR \
-        num_training_iter=32000 \
-        eval_frequency=16000 \
-        checkpoint_frequency=16000 \
-        'log_loss_at_timesteps=[10,100]'
-    ```
-11. **Evaluate the measurement function after retraining**
+## Lightweight Local Experiment
 
-    ```shell
-    python scripts/compute_measure_function.py \
-        seed=711 \
-        pretrained_model_dir_path=$RETRAINED_MODEL_DIR/pipeline/unet \
-        pretrained_model_config_path=${SUBDIR}/.hydra/config.yaml \
-        samples_dir_path=${MODEL_TRAIN_OUTPUT_DIR}/DatasetType.cifar2/idx_train-0/ddpm_samples \
-        batch_size=128 \
-        dataset_name=cifar2 \
-        num_samples_for_measurement=5000 \
-        hydra.run.dir=$RETRAINED_MODEL_DIR/'ddpm_samples_${measurement}_measurement' \
-        measurement=LOSS;
-    ```
-    After that, one can compare the `LOSS` measurements of the model trained on the full dataset at 
-    `$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement/idx_train-0` and for the retrained model at `$RETRAINED_MODEL_DIR/'ddpm_samples_MeasurementType.LOSS_measurement`.
-    
+### 1. Generate LDS Indices
 
-# Citation
-If you find this project useful in your research, please consider citing our [paper](https://openreview.net/forum?id=esYrEndGsr):
+```bash
+python scripts/generate_retrain_idxs.py \
+  dataset_name=cifar2 \
+  seed=0 \
+  retrain_subsample_size=256 \
+  core_subsample_size=512 \
+  num_validation_subsamples=32 \
+  num_subsampled_datasets=8 \
+  data_cache_dir=./.hf_cache/datasets \
+  idxs_save_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2 \
+  hydra.run.dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2
+```
+
+This creates:
+
+```text
+outputs_local/idxs/DatasetType.cifar2/idx_train.csv
+outputs_local/idxs/DatasetType.cifar2/idx_val.csv
+outputs_local/idxs/DatasetType.cifar2/retrain/sub_idx_0.csv
+...
+outputs_local/idxs/DatasetType.cifar2/retrain/sub_idx_7.csv
+```
+
+### 2. Train the Core Diffusion Model
+
+Training-time evaluation is disabled because the attribution experiments only need
+the final saved pipeline.
+
+```bash
+accelerate launch scripts/train_unconditional.py \
+  --config-name cifar2_ddpm \
+  seed=0 \
+  num_training_iter=1500 \
+  eval_frequency=500 \
+  checkpoint_frequency=500 \
+  run_eval_during_training=False \
+  data.examples_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/idx_train.csv \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR \
+  wandb.mode=offline \
+  dataloader.train_batch_size=16 \
+  dataloader.eval_batch_size=16 \
+  dataloader.num_workers=0 \
+  dataloader.persistent_workers=False \
+  dataloader.pin_memory=False \
+  'log_loss_at_timesteps=[10,100,500]'
+```
+
+The trained model is saved at:
+
+```text
+outputs_local/DatasetType.cifar2/idx_train-0/pipeline
+```
+
+### 3. Generate Query Samples
+
+```bash
+python scripts/sample_unconditional.py \
+  seed=0 \
+  pretrained_pipeline_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline \
+  num_samples_to_generate=32 \
+  batch_size=8 \
+  sampling_method=DDPM \
+  num_inference_steps=100 \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples
+```
+
+### 4. Train Retrained Models
+
+```bash
+for SUBIDX in 0 1 2 3 4 5 6 7; do
+  accelerate launch scripts/train_unconditional.py \
+    --config-name cifar2_ddpm \
+    seed=0 \
+    num_training_iter=800 \
+    eval_frequency=400 \
+    checkpoint_frequency=400 \
+    run_eval_during_training=False \
+    data.examples_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain/sub_idx_$SUBIDX.csv \
+    hydra.run.dir=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/subidx$SUBIDX-0 \
+    wandb.mode=offline \
+    dataloader.train_batch_size=16 \
+    dataloader.eval_batch_size=16 \
+    dataloader.num_workers=0 \
+    dataloader.persistent_workers=False \
+    dataloader.pin_memory=False \
+    'log_loss_at_timesteps=[10,100,500]'
+done
+```
+
+### 5. Compute Measurement Values
+
+Core model:
+
+```bash
+python scripts/compute_measure_function.py \
+  seed=0 \
+  pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet \
+  pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml \
+  samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+  batch_size=8 \
+  dataset_name=cifar2 \
+  num_samples_for_measurement=8 \
+  measurement=LOSS \
+  hydra.run.dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement/idx_train-0
+```
+
+Retrained models:
+
+```bash
+for SUBIDX in 0 1 2 3 4 5 6 7; do
+  python scripts/compute_measure_function.py \
+    seed=0 \
+    pretrained_model_dir_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/subidx$SUBIDX-0/pipeline/unet \
+    pretrained_model_config_path=$PROJECT_OUTPUT_DIR/DatasetType.cifar2/subidx$SUBIDX-0/.hydra/config.yaml \
+    samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+    batch_size=8 \
+    dataset_name=cifar2 \
+    num_samples_for_measurement=8 \
+    measurement=LOSS \
+    hydra.run.dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement/subidx$SUBIDX-0
+done
+```
+
+## Influence Methods
+
+All methods write an attribution matrix:
+
+```text
+influence_scores.npy
+```
+
+with shape:
+
+```text
+[num_query_samples, num_train_examples] = [32, 512]
+```
+
+### Method 1: Global K-FAC Influence
+
+```bash
+python scripts/compute_influence.py \
+  --config-name compute_influence_default \
+  seed=0 \
+  preconditioner=kfac \
+  measurement=LOSS \
+  kfac.num_samples_for_loss=4 \
+  kfac.correct_eigenvalues=False \
+  kfac.use_progressbar=True \
+  kfac.damping=1e-6 \
+  kfac_dataloader.train_batch_size=16 \
+  kfac_dataloader.eval_batch_size=16 \
+  kfac_dataloader.num_workers=0 \
+  kfac_dataloader.persistent_workers=False \
+  kfac_dataloader.pin_memory=False \
+  cache_inverse_kfac=False \
+  cached_inverse_kfac_path=null \
+  num_samples_for_loss_scoring=4 \
+  num_samples_for_measurement_scoring=4 \
+  num_loss_batch_aggregations=1 \
+  num_measurement_batch_aggregations=1 \
+  cache_query_gradients=True \
+  query_batch_size=1 \
+  train_batch_size=4 \
+  outer_is_query_in_score_loop=False \
+  pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet \
+  pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml \
+  samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/influence_global_kfac
+```
+
+LDS:
+
+```bash
+python scripts/lds_score.py \
+  --config-name compute_lds_score_default \
+  dataset=cifar2 \
+  num_seeds=1 \
+  num_retrained_models=8 \
+  retrained_model_idxs_dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain \
+  measurement_dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement \
+  train_model_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/idx_train.csv \
+  influence_path=$MODEL_TRAIN_OUTPUT_DIR/influence_global_kfac/influence_scores.npy \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/lds_global_kfac
+```
+
+### Method 2: Hessian-Free Gradient Similarity
+
+```bash
+python scripts/compute_influence.py \
+  --config-name compute_influence_default \
+  seed=0 \
+  preconditioner=identity \
+  measurement=LOSS \
+  kfac.num_samples_for_loss=1 \
+  cache_inverse_kfac=False \
+  cached_inverse_kfac_path=null \
+  num_samples_for_loss_scoring=4 \
+  num_samples_for_measurement_scoring=4 \
+  num_loss_batch_aggregations=1 \
+  num_measurement_batch_aggregations=1 \
+  cache_query_gradients=True \
+  query_batch_size=1 \
+  train_batch_size=4 \
+  outer_is_query_in_score_loop=False \
+  pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet \
+  pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml \
+  samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/influence_gradient_similarity
+```
+
+LDS:
+
+```bash
+python scripts/lds_score.py \
+  --config-name compute_lds_score_default \
+  dataset=cifar2 \
+  num_seeds=1 \
+  num_retrained_models=8 \
+  retrained_model_idxs_dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain \
+  measurement_dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement \
+  train_model_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/idx_train.csv \
+  influence_path=$MODEL_TRAIN_OUTPUT_DIR/influence_gradient_similarity/influence_scores.npy \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/lds_gradient_similarity
+```
+
+### Method 3: Time-Factorized K-FAC Influence
+
+```bash
+python scripts/compute_influence.py \
+  --config-name compute_influence_default \
+  seed=0 \
+  influence_method=time_factorized \
+  preconditioner=kfac \
+  measurement=LOSS \
+  'time_factorized_timesteps=[100,500]' \
+  'time_factorized_weights=[0.5,0.5]' \
+  kfac.num_samples_for_loss=2 \
+  kfac.correct_eigenvalues=False \
+  kfac.use_progressbar=True \
+  kfac.damping=1e-6 \
+  kfac_dataloader.train_batch_size=16 \
+  kfac_dataloader.eval_batch_size=16 \
+  kfac_dataloader.num_workers=0 \
+  kfac_dataloader.persistent_workers=False \
+  kfac_dataloader.pin_memory=False \
+  cache_inverse_kfac=False \
+  cached_inverse_kfac_path=null \
+  cache_timewise_inverse_kfac=False \
+  timewise_cached_inverse_kfac_dir=null \
+  num_samples_for_loss_scoring=2 \
+  num_samples_for_measurement_scoring=2 \
+  num_loss_batch_aggregations=1 \
+  num_measurement_batch_aggregations=1 \
+  cache_query_gradients=True \
+  query_batch_size=1 \
+  train_batch_size=4 \
+  outer_is_query_in_score_loop=False \
+  pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet \
+  pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml \
+  samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/influence_time_factorized_kfac_t100_500
+```
+
+LDS:
+
+```bash
+python scripts/lds_score.py \
+  --config-name compute_lds_score_default \
+  dataset=cifar2 \
+  num_seeds=1 \
+  num_retrained_models=8 \
+  retrained_model_idxs_dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain \
+  measurement_dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement \
+  train_model_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/idx_train.csv \
+  influence_path=$MODEL_TRAIN_OUTPUT_DIR/influence_time_factorized_kfac_t100_500/influence_scores.npy \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/lds_time_factorized_kfac_t100_500
+```
+
+### Method 4: Time-Factorized Gradient Similarity
+
+```bash
+python scripts/compute_influence.py \
+  --config-name compute_influence_default \
+  seed=0 \
+  influence_method=time_factorized \
+  preconditioner=identity \
+  measurement=LOSS \
+  'time_factorized_timesteps=[100,500,900]' \
+  'time_factorized_weights=[0.3333333333,0.3333333333,0.3333333334]' \
+  kfac.num_samples_for_loss=1 \
+  cache_inverse_kfac=False \
+  cached_inverse_kfac_path=null \
+  cache_timewise_inverse_kfac=False \
+  timewise_cached_inverse_kfac_dir=null \
+  num_samples_for_loss_scoring=4 \
+  num_samples_for_measurement_scoring=4 \
+  num_loss_batch_aggregations=1 \
+  num_measurement_batch_aggregations=1 \
+  cache_query_gradients=True \
+  query_batch_size=1 \
+  train_batch_size=4 \
+  outer_is_query_in_score_loop=False \
+  pretrained_model_dir_path=$MODEL_TRAIN_OUTPUT_DIR/pipeline/unet \
+  pretrained_model_config_path=$MODEL_TRAIN_OUTPUT_DIR/.hydra/config.yaml \
+  samples_dir_path=$MODEL_TRAIN_OUTPUT_DIR/ddpm_samples \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/influence_time_factorized_identity_t100_500_900
+```
+
+LDS:
+
+```bash
+python scripts/lds_score.py \
+  --config-name compute_lds_score_default \
+  dataset=cifar2 \
+  num_seeds=1 \
+  num_retrained_models=8 \
+  retrained_model_idxs_dir=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/retrain \
+  measurement_dir=$PROJECT_OUTPUT_DIR/measurements/DatasetType.cifar2/ddpm_samples_MeasurementType.LOSS_measurement \
+  train_model_idxs_path=$PROJECT_OUTPUT_DIR/idxs/DatasetType.cifar2/idx_train.csv \
+  influence_path=$MODEL_TRAIN_OUTPUT_DIR/influence_time_factorized_identity_t100_500_900/influence_scores.npy \
+  hydra.run.dir=$MODEL_TRAIN_OUTPUT_DIR/lds_time_factorized_identity_t100_500_900
+```
+
+## Local Results
+
+Small-scale LDS results from our local Mac run:
+
+| Method | Curvature correction | Timesteps | LDS rank correlation mean | SE |
+|---|---|---:|---:|---:|
+| Global K-FAC | K-FAC inverse GGN | - | 0.0179 | 0.0679 |
+| Gradient similarity | none | - | 0.1250 | 0.0769 |
+| Time-factorized K-FAC | timestep-wise K-FAC inverse GGN | [100, 500] | -0.0885 | 0.0872 |
+| Time-factorized identity | none | [100, 500, 900] | 0.0588 | 0.0628 |
+
+These numbers should be interpreted as a lightweight local comparison rather than a
+large-scale benchmark. The LDS estimates are noisy because only 8 retrained subsets
+and 1 seed per subset were used.
+
+## Top-20 Influential Sample Overlap
+
+Average overlap between the top-20 positive influential training samples, averaged
+over 32 query samples:
+
+| Method A | Method B | Avg. overlap / 20 | Fraction |
+|---|---|---:|---:|
+| Global K-FAC | Gradient similarity | 0.938 | 0.047 |
+| Global K-FAC | Time-factorized K-FAC | 3.375 | 0.169 |
+| Global K-FAC | Time-factorized identity | 1.594 | 0.080 |
+| Gradient similarity | Time-factorized K-FAC | 1.062 | 0.053 |
+| Gradient similarity | Time-factorized identity | 1.844 | 0.092 |
+| Time-factorized K-FAC | Time-factorized identity | 2.531 | 0.127 |
+
+For reference, the random expected overlap is approximately:
+
+```text
+20 * 20 / 512 = 0.78
+```
+
+## Notes
+
+- `Across seeds` LDS statistics are `NaN` in this setup because `num_seeds=1`.
+- Training-time evaluation is disabled with `run_eval_during_training=False` to
+  avoid expensive ELBO computation during local training.
+- Inverse K-FAC disk caching is disabled because the installed `curvlinops`
+  version exposes K-FAC inversion through `kfac_ggn.inverse(...)` rather than the
+  older `KFACInverseLinearOperator` class.
+
+## Citation
+
+If you use the original influence-function code, please cite:
 
 ```bibtex
 @inproceedings{

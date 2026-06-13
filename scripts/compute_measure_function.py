@@ -163,7 +163,7 @@ def main(config: ComputeMeasureFunctionConfig):
         dataset,
         shuffle=False,
         batch_size=config.batch_size,
-        num_workers=1,  # Don't need many workers since we'll be sampling noise many times
+        num_workers=0,  # Avoid pickling dataset transforms on macOS spawn workers.
         drop_last=False,
     )
 
